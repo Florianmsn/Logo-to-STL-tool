@@ -1,7 +1,7 @@
 @echo off
 setlocal EnableExtensions
 cd /d "%~dp0"
-title Logo to STL Tool 9.0
+title Logo to STL Tool 9.1
 
 set "PYTHON_CMD="
 where py >nul 2>nul

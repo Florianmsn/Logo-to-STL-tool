@@ -21,7 +21,7 @@ except ImportError:
     from logo_inlay_core import closest_color_name as guess_color_name
 
 
-APP_TITLE = "Logo to STL Tool 9.0"
+APP_TITLE = "Logo to STL Tool 9.1"
 MANUAL_AUTO_LABEL = -2147483000
 APP_DIR = Path.home() / ".logo_inlay_tool"
 SETTINGS_FILE = APP_DIR / "settings.json"
@@ -154,7 +154,7 @@ DEFAULT_PROFILES = {
 
 TIP = {
     "target": "Final STL footprint in millimeters. Width always sets the exact final STL width. With Lock aspect ratio enabled, Height follows automatically. If disabled, Width and Height are applied independently and exactly.",
-    "colors": "Number of colors to detect in the source image. Higher values can capture more shades, but may also detect anti-aliasing and compression artifacts as separate colors.",
+    "colors": "Number of source colors to detect. Blended edge pixels are checked against nearby source colors to reduce false-color outlines. Choose the number of real colors in the logo; a higher value can also detect compression artifacts as separate shades.",
     "height": "Height of the printable logo/inlay parts in millimeters.",
     "cut": "Depth of the cutout / negative body. For a flush insert, this is usually the same as the part height.",
     "clearance": "Extra clearance around the cutout. 0 creates an exact fit; higher values make the opening looser.",
@@ -1076,7 +1076,11 @@ class App(tk.Tk):
 
         ttk.Label(
             adv,
-            text="These settings change color detection. Click (Start) Analyze Colors to apply them.",
+            text=(
+                "Blended edges are checked against nearby source colors. "
+                "Click (Start) Analyze Colors to apply these settings; "
+                "this resets grouping and manual edits."
+            ),
             wraplength=330
         ).pack(fill="x", pady=(6, 0))
         # Bind after all child widgets exist, so the wheel works over entries,
@@ -1818,9 +1822,16 @@ class App(tk.Tk):
         # Build an initial frozen result from the default group assignments.
         # This is silent because there are no Manual changes yet.
         self.calculate_manual_result(silent=True)
+        edge_pixels = int(
+            self.analysis.get("analysis_stats", {}).get("edge_pixels_corrected", 0)
+        )
+        edge_summary = (
+            f" {edge_pixels:,} blended edge pixels resolved locally."
+            if edge_pixels else ""
+        )
         self.status.set(
-            "Colors detected. Assign groups, then use Manual for fine adjustments if needed. "
-            "After Calculate, the final color map is frozen for Preview and STL export."
+            "Colors detected." + edge_summary
+            + " Assign groups, refine in Manual, then click Calculate."
         )
         self.update_group_status()
         self.update_group_preview()
@@ -3311,6 +3322,12 @@ class App(tk.Tk):
                 f"• {w.get('file', '?')}: "
                 f"{w.get('bad_edges', 0)} problematic edges "
                 f"({w.get('boundary_edges', 0)} open)"
+                + (
+                    "; inconsistent face directions"
+                    if not w.get("winding_consistent", True)
+                    or not w.get("raw_winding_consistent", True)
+                    else ""
+                )
                 for w in warnings
             )
             messagebox.showwarning(

@@ -1,388 +1,137 @@
 # Logo to STL Tool
 
-A Windows desktop application for converting raster logos into separate STL files for multi-color 3D printing.
+A Windows desktop application that turns a raster logo into separate STL files for multi-color 3D printing, plus matching cutout bodies.
 
-## Current Version
+## Current version: 9.1
 
-**v9.0**
+Version 9.1 fixes false-color fringes at image edges. A mixed pixel between black and cream can be numerically closer to olive than to either endpoint. A global nearest-color classifier can therefore create a thin green line where the source has only a black/cream transition.
 
-V9 is a major internal architecture rewrite. The central rule is:
+Analysis now checks uncertain edge pixels against nearby, confident source colors. It corrects a third-color assignment only when a local two-color blend explains the source pixel substantially better. Close matches to real palette colors are preserved, including one-pixel details. Background is excluded from the color evidence.
 
-> **After Calculate, color ownership is frozen.**
+The correction runs during **(Start) Analyze Colors**. Re-analyze an image in 9.1 to get the new result; pressing Calculate on an old analysis cannot redo source-color recognition. Re-analysis resets grouping and manual edits.
 
-STL Preview, Final Preview and STL export all use the same immutable final color map. Geometry generation is no longer allowed to decide, smooth, repair or reassign colors.
+See [RELEASE_NOTES_v9.1.md](RELEASE_NOTES_v9.1.md) and [TEST_REPORT_V9_1.md](TEST_REPORT_V9_1.md) for the changes, measured regression results and test limitations.
 
-## Why V9 Was Rebuilt
+## Workflow
 
-Older versions had accumulated several independent color-repair stages:
+1. Select a PNG, JPG/JPEG, WEBP or BMP logo and click **(Start) Analyze Colors**. Choose the number of real source colors under **Colors to detect**.
+2. Below the Edit preview, click **Show** for a detected shade, then a color button to assign its print group. Several shades can share a group. Use **AUTO** when a shade needs to become different neighboring colors in different places; use **BG** to remove it.
+3. In **Manual**, use Brush, Line, Fill Area or Eyedropper for corrections. Brush defaults to one pixel. Your strokes appear immediately; other tabs keep the last calculated result until you click **Calculate**.
+4. Click **Calculate** to resolve AUTO and commit the edited map. Check **STL Preview** and, if useful, **Final Preview** for placement on a target surface.
+5. Click **(Finish) Generate STLs**. The output folder defaults to `<ProjectName>_STL` next to the source image. **Folder** selects a different parent directory.
 
-- color cleanup
-- AUTO redistribution
-- smoothing
-- separate vectorization of every color
-- overlap repair
-- vector-gap filling
-- tiny vector-island reassignment
-- post-scaling geometry repair
+SVG input is not supported. Export it to a raster format before loading.
 
-This meant a region that looked correct in Manual could still be assigned to another color later during STL generation.
+## One final color map
 
-V9 removes that architecture.
+The V9 architecture remains: **after Calculate, color ownership is frozen**.
 
-## New V9 Pipeline
+- Manual strokes are edits to a draft; Calculate commits the result.
+- AUTO uses only print colors sharing real horizontal or vertical edges with its connected region.
+- Background remains empty and cannot be filled by AUTO or STL generation.
+- The committed map is read-only. STL Preview, Final Preview and export share that map.
+- Every final pixel becomes an exact rectangular cell in the geometry. Adjacent colors share boundaries; export does not independently smooth or recolor them.
 
-```text
-Source Image
-    ↓
-Analyze Colors
-    ↓
-Assign detected shades to print groups / AUTO / BG
-    ↓
-Manual corrections
-    ↓
-Calculate
-    ├─ clean tiny automatic raster artifacts
-    ├─ resolve AUTO using real edge-adjacent colors only
-    └─ freeze one FINAL COLOR MAP
-    ↓
-Exact raster-cell geometry
-    ↓
-STL Preview / Final Preview / STL Export
-```
+Small raster steps can still be visible on curves. Analysis Resolution is an upper limit, not an upscaler: increasing it beyond the source image size does not invent detail. A clear, sufficiently large source logo gives the best starting point.
 
-There is no color decision after the final map has been frozen.
+## Color recognition and cleanup
 
-## Final Color Map
+**Blended edge correction** is automatic during analysis. It uses both source RGB values and nearby color evidence; it does not simply delete every narrow component or replace it with the most common global color. The analysis status reports how many pixels were corrected.
 
-The final map contains only:
+**Min. Island Area (mm²)** is a separate optional cleanup during Calculate. Components below this physical area may be reassigned to a stable, directly adjacent print color, using shared edges and then local majority. Setting it to **0** disables this size-based cleanup and preserves small detected details. Manually painted print pixels are protected even when the threshold is larger than their area.
 
-```text
--1      Background / no print
-0..N    Final print-color group IDs
-```
+**Group similar colors automatically** merges close detected shades during analysis. If disabled, separate detected shades begin in separate numbered groups. Color Distance controls this merge, not edge correction.
 
-After a successful Calculate:
+An isolated AUTO region without an edge-adjacent print color produces a clear calculation error. It needs a manual assignment; no remote palette color is silently substituted.
 
-- the map is copied into committed state
-- the committed NumPy array is made **read-only**
-- geometry workers receive copies
-- STL code never receives detected color clusters or AUTO rules
-- geometry code cannot recolor a pixel
+The program cannot infer artistic intent from every ambiguous pixel. For example, a real gray line can have the same RGB value as a black/white edge blend. Clear palette matches are deliberately kept; complex gradients and heavily compressed or very small images can still need manual work.
 
-Changing a color assignment or making a new Manual edit marks the result as pending again until Calculate is pressed.
+## Manual tools
 
-## Manual Editing
+- **Brush** and **Line** draw with the selected print color, AUTO or BG.
+- **Fill Area** changes the connected area under the pointer.
+- **Eyedropper** selects a group's drawing target.
+- **Undo** and **Reset** revert draft changes.
+- Mouse wheel zooms; the middle button pans.
+- **Background Color** changes only the Manual display background.
+- **Calculate** applies pending changes to the other previews and export.
 
-The Manual tab edits the color assignment directly.
+## Dimensions and target surface
 
-Tools:
+Logo Width and Logo Height control the exact final STL footprint, ignoring removed/transparent outer margins. With **Lock aspect ratio** enabled, editing either dimension updates the other. With it disabled, both dimensions are independent.
 
-- Brush
-- Line
-- Fill Area
-- Eyedropper
-- Undo
-- Reset
-- Zoom
-- middle-mouse pan
+Part Height controls the printed colors. Cutout Depth controls the cutout bodies. Clearance expands the negative cutout's outer boundary; 0 makes an exact footprint match.
 
-### Manual lock
+Target surface dimensions and color are used by Final Preview for placement. They do not change the source color detection.
 
-A print-color pixel that you deliberately paint in Manual is protected.
+## Compact display support
 
-Automatic tiny-artifact cleanup may not remove that manually painted pixel.
+The Quick Workflow and left settings sections can collapse. Drag the visible **DRAG TO RESIZE PREVIEW / COLORS** grip to make more room for the detected colors; the Edit image scales with its pane. Settings, detected colors and STL Preview support scrolling.
 
-A manually painted tiny detail is preserved, but it is **not promoted into a cleanup seed that can grow and absorb neighboring noise**.
+File & Export, Logo & Analysis and Color Analysis open by default. Profile, Target Surface & Fit and Geometry & Cleanup start collapsed.
 
-## AUTO
+## Output
 
-AUTO is resolved only when Calculate is pressed.
-
-Rules:
-
-- only horizontal / vertical pixel-edge contact counts
-- diagonal-only colors are not candidates
-- non-touching colors elsewhere in the logo are not candidates
-- each connected AUTO region is processed independently
-- valid neighboring print colors propagate geodesically through that AUTO region
-- an isolated AUTO region with no real print-color edge is reported instead of being assigned to an unrelated color
-
-There is no global nearest-color or RGB-based AUTO fallback.
-
-## Tiny Artifact Cleanup
-
-`Min. Island Area (mm²)` is applied during Calculate, before the map is frozen.
-
-A tiny automatic print-color component may move only to a sufficiently stable print-color region that shares a real horizontal / vertical edge.
-
-Selection:
-
-1. most shared edges
-2. local stable-color majority only for an exact tie
-
-The following cannot become replacement candidates:
-
-- diagonal-only colors
-- remote colors
-- other tiny unstable components
-
-Manually locked print pixels and isolated details surrounded only by Background are preserved.
-
-## Exact Raster-Cell Geometry
-
-This is the biggest change in V9.
-
-Older versions vectorized every print color independently. Independent contour approximation could create small gaps or overlaps that then needed additional color decisions.
-
-V9 instead treats every final raster pixel as an exact rectangular cell.
-
-For example:
+An example project produces English filenames:
 
 ```text
-R R R W W
-R R R W W
-R R B B B
+my_project_color_01_black.stl
+my_project_color_02_white.stl
+my_project_color_03_green.stl
+my_project_complete_cutout.stl
+my_project_negative_clearance_0_08mm.stl
+my_project_preview.png
+my_project_info.json
+my_project_original.png
 ```
 
-already has a mathematically exact owner for every printable cell.
+The original copy keeps its source extension. The JSON records dimensions, files, area checks and mesh warnings. Mesh diagnostics do not block STL output; a slicer can still repair a mesh when necessary.
 
-The geometry builder:
+## Run from source
 
-1. crops the frozen final map to its printable bounding box
-2. merges identical horizontal pixel runs vertically into larger rectangles
-3. unions those exact rectangles for each print group
-4. applies the requested physical Width / Height
-5. extrudes the resulting geometry
-
-Adjacent colors therefore share the same cell boundaries by construction.
-
-The geometry stage contains no:
-
-- Gaussian color smoothing
-- contour-based recoloring
-- vector-gap owner
-- nearest-color fallback
-- largest-color fallback
-- vector-island recoloring
-- post-scale color reassignment
-
-## Geometry & Cleanup Controls
-
-The old geometry controls that caused independent contour approximation were intentionally removed.
-
-V9 no longer exposes:
-
-- Edge Smoothing
-- Geometry Resolution
-- Contour Simplification
-- Contour Mode
-
-The important controls are now simpler:
-
-- **Analysis Resolution**
-- **Min. Island Area**
-- final Width / Height
-- Part Height
-- Cutout Depth
-- Clearance
-
-For finer physical edge detail, use a higher-quality source image and/or a higher Analysis Resolution, then run Analyze Colors again.
-
-## Exact STL Dimensions
-
-`Logo Width (mm)` and `Logo Height (mm)` describe the final printable footprint.
-
-With **Lock aspect ratio** enabled:
-
-- changing Width updates Height
-- changing Height updates Width
-- the printable final-map aspect ratio is preserved
-
-With the lock disabled:
-
-- Width and Height are independent
-- both are applied exactly
-
-Transparent / BG margins outside the printable content do not reduce the requested footprint.
-
-## Background
-
-BG is not a color.
-
-BG cells are simply absent from the exact geometry.
-
-Therefore BG cannot later be filled by:
-
-- AUTO
-- STL smoothing
-- gap repair
-- polygon recoloring
-
-Those later color-repair stages do not exist in V9.
-
-## STL Output
-
-Example:
-
-```text
-my_project_STL/
-├── my_project_color_01_black.stl
-├── my_project_color_02_white.stl
-├── my_project_color_03_red.stl
-├── my_project_complete_cutout.stl
-├── my_project_negative_clearance_0_08mm.stl
-├── my_project_preview.png
-├── my_project_info.json
-└── my_project_original.png
-```
-
-The metadata JSON explicitly records:
-
-```text
-geometry_mode: exact_raster_cells
-colors_frozen_after_calculate: true
-```
-
-Mesh manifold checks remain diagnostic. A mesh is still exported if a slicer repair warning is required.
-
-## Compact Display Support
-
-Retained from previous versions:
-
-- collapsible Quick Workflow
-- draggable Preview / Colors divider
-- visible resize grip
-- automatically resizing Edit preview
-- scrollable left settings
-- scrollable detected colors
-- mouse-wheel scrolling in STL Preview
-
-Default open sections:
-
-- File & Export
-- Logo & Analysis
-- Color Analysis
-
-Default collapsed sections:
-
-- Profile
-- Target Surface & Fit
-- Geometry & Cleanup
-
-## Typical Workflow
-
-1. Load a logo
-2. Click **(Start) Analyze Colors**
-3. Assign detected shades to print groups, AUTO or BG
-4. Correct anything necessary in **Manual**
-5. Click **Calculate**
-6. Inspect the frozen result in Manual
-7. Review **STL Preview**
-8. Optionally review **Final Preview**
-9. Click **(Finish) Generate STLs**
-
-If you make another Manual or grouping change, press Calculate again before exporting.
-
-## Performance Changes
-
-Color analysis now trains K-Means on a bounded deterministic sample and then classifies all visible pixels in chunks.
-
-The final-map cleanup and exact-cell geometry avoid the repeated full-image smoothing and repeated Shapely difference/intersection repair chain used by older releases.
-
-Indicative automated benchmark results in the development environment:
-
-```text
-1200 × 800 synthetic color analysis: ~0.5 s
-
-1600 × 1000 final-map stress test:
-finalize / cleanup: ~0.2 s
-exact geometry:     ~0.06 s
-
-640 × 420 five-color end-to-end benchmark:
-analysis: ~0.28 s
-finalize: ~0.03 s
-STL export: ~1.16 s
-7 STL files total: ~1.5 MB
-manifold warnings: 0
-```
-
-These numbers depend on CPU, image complexity and source resolution.
-
-## Profiles and Existing Settings
-
-For backward compatibility V9 intentionally continues using:
-
-```text
-~/.logo_inlay_tool/
-```
-
-Old profiles/settings containing removed geometry keys are tolerated and the obsolete keys are ignored.
-
-The internal Python source filenames are also retained as:
-
-```text
-logo_inlay_app.py
-logo_inlay_core.py
-```
-
-This is intentional so an existing GitHub repository can replace the old files directly without leaving duplicate source files. The application name is **Logo to STL Tool**.
-
-## Run from Source
-
-Install dependencies:
+Use Python 3.10 or later with Tkinter available:
 
 ```bash
 python -m pip install -r requirements.txt
-```
-
-Start:
-
-```bash
 python logo_inlay_app.py
 ```
 
-or:
+On Windows you can also run `start_app.bat`.
+
+## Build the Windows executable
+
+Run `build_exe.bat` on Windows. The script locates Python, installs the requirements and runs PyInstaller. The result is:
 
 ```text
-start_app.bat
+dist/Logo to STL Tool 9.1.exe
 ```
 
-## Build the Windows EXE
+Python is needed on the build computer. The bundled executable is intended to run on compatible Windows computers without a separate Python installation. Build for the Windows architecture you intend to distribute. This release's Windows build and interactive Windows GUI need local verification; they were not run in the Linux test environment.
 
-Run:
+## Settings and profiles
+
+Settings and named profiles retain the existing location for compatibility:
 
 ```text
-build_exe.bat
+~/.logo_inlay_tool/settings.json
+~/.logo_inlay_tool/profiles.json
 ```
 
-The builder checks for a real Python installation in this order:
+On Windows, `~` is your user profile directory. The profile section's **Save** button saves the current settings as a named profile. Source filenames remain `logo_inlay_app.py` and `logo_inlay_core.py` so existing repository files can be replaced directly.
 
-1. `py -3`
-2. `python`
-3. `python3`
+## Reproducible tests
 
-It verifies pip / PyInstaller and reports success only if the new executable actually exists.
+The package includes synthetic regression tests; no proprietary sample logos are distributed.
 
-Output:
-
-```text
-dist/Logo to STL Tool 9.0.exe
+```bash
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
 ```
 
-## Testing
+See the test report for which checks use real core/app handlers and which require an interactive display. A passing test run is evidence for those cases, not a guarantee about every possible logo or slicer.
 
-See:
+## Development and license
 
-[TEST_REPORT_V9_0.md](TEST_REPORT_V9_0.md)
+Created by **Florian Hofmann Hesse** with development assistance from **ChatGPT by OpenAI**.
 
-V9 received a broad automated Core + Tkinter GUI regression pass. This significantly reduces regression risk, but automated coverage is not a guarantee that software can never contain a bug. A real-world test with representative logos is still recommended before publishing the release.
-
-## Development
-
-Created by **Florian Hesse** with development assistance from **ChatGPT by OpenAI**.
-
-ChatGPT was used for code generation, architecture work, debugging, UI refinement and regression testing.
-
-## License
-
-MIT License. See [LICENSE](LICENSE).
+MIT License. See [LICENSE](LICENSE). No rights to third-party logos are included.

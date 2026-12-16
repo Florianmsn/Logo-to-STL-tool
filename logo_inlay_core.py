@@ -218,6 +218,130 @@ def quantize(rgba: np.ndarray, visible: np.ndarray, k: int):
     return label_img, np.clip(final_centers, 0, 255).astype(np.uint8)
 
 
+def _correct_antialias_labels(rgba, visible, label_img, centers):
+    """Keep a blended edge from borrowing an unrelated palette color.
+
+    A black/cream transition can be closer to olive in RGB than to either
+    endpoint. Nearest-center quantization alone therefore creates a thin olive
+    line. Only reconsider pixels that do not closely match their own center,
+    and only when two confident colors on opposite sides within three pixels
+    explain the source RGB as a substantially better blend.
+
+    Strong color matches are never changed, even for one-pixel details. Rays
+    stop at background, so a detached region cannot lend a color across a hole.
+    This runs once during analysis; Calculate, previews and STL export continue
+    to use the user's labels and the committed final map without this heuristic.
+    """
+    labels = np.asarray(label_img)
+    palette = np.asarray(centers, dtype=np.float32)
+    valid = np.asarray(visible, dtype=bool) & (labels >= 0)
+    result = labels.copy()
+    stats = {"edge_pixels_corrected": 0, "edge_pixels_checked": 0}
+    if len(palette) < 3 or not np.any(valid):
+        return result, stats
+
+    # A close match is affirmative evidence of a real color, irrespective of
+    # feature size. Adapt the tolerance when palette colors are close together.
+    separation = np.linalg.norm(palette[:, None, :] - palette[None, :, :], axis=2)
+    np.fill_diagonal(separation, np.inf)
+    tolerance = np.minimum(24.0, 0.18 * np.min(separation, axis=1))
+
+    h, w = labels.shape
+    rgba_flat = np.asarray(rgba).reshape((-1, 4))
+    labels_flat = labels.ravel()
+    valid_flat = valid.ravel()
+    confident = np.zeros(labels.size, dtype=bool)
+    chunk_size = 200_000
+    for start in range(0, labels.size, chunk_size):
+        stop = min(start + chunk_size, labels.size)
+        ids = labels_flat[start:stop]
+        colors = rgba_flat[start:stop, :3].astype(np.float32)
+        error = np.linalg.norm(colors - palette[np.maximum(ids, 0)], axis=1)
+        confident[start:stop] = valid_flat[start:stop] & (
+            error <= tolerance[np.maximum(ids, 0)]
+        )
+
+    seeds = (confident & (rgba_flat[:, 3] > 128)).reshape(labels.shape)
+    uncertain = np.flatnonzero(valid_flat & ~confident)
+    stats["edge_pixels_checked"] = int(len(uncertain))
+    directions = ((0, 1), (1, 0), (1, 1), (1, -1))
+    result_flat = result.ravel()
+
+    # Work on uncertain pixels only, in bounded chunks. No K-by-K-by-image
+    # distance tensor is needed, even for a large image or many detected colors.
+    for start in range(0, len(uncertain), chunk_size):
+        positions = uncertain[start : start + chunk_size]
+        ys, xs = np.divmod(positions, w)
+        original = labels_flat[positions]
+        colors = rgba_flat[positions, :3].astype(np.float32)
+        own_error = np.linalg.norm(colors - palette[original], axis=1)
+        chosen = original.copy()
+        best_residual = np.full(len(positions), np.inf, dtype=np.float32)
+
+        def find_seed(dy, dx):
+            found = np.full(len(positions), -1, dtype=np.int32)
+            active = np.ones(len(positions), dtype=bool)
+            for distance in range(1, 4):
+                yy, xx = ys + dy * distance, xs + dx * distance
+                active &= (yy >= 0) & (yy < h) & (xx >= 0) & (xx < w)
+                yy = np.clip(yy, 0, h - 1)
+                xx = np.clip(xx, 0, w - 1)
+                active &= valid[yy, xx]
+                if dy and dx:
+                    # Do not cut diagonally across a background corner. Both
+                    # orthogonal bridge cells must belong to the same visible
+                    # neighborhood as this step.
+                    previous_y = np.clip(ys + dy * (distance - 1), 0, h - 1)
+                    previous_x = np.clip(xs + dx * (distance - 1), 0, w - 1)
+                    active &= valid[previous_y, xx] & valid[yy, previous_x]
+                hit = active & seeds[yy, xx]
+                found[hit] = labels[yy[hit], xx[hit]]
+                active[hit] = False
+            return found
+
+        for dy, dx in directions:
+            left = find_seed(dy, dx)
+            right = find_seed(-dy, -dx)
+            pair = (
+                (left >= 0)
+                & (right >= 0)
+                & (left != right)
+                & (left != original)
+                & (right != original)
+            )
+            indices = np.flatnonzero(pair)
+            if not len(indices):
+                continue
+
+            a, b = palette[left[indices]], palette[right[indices]]
+            span = b - a
+            span_squared = np.sum(span * span, axis=1)
+            fraction = np.sum((colors[indices] - a) * span, axis=1) / np.maximum(
+                span_squared, 1e-12
+            )
+            residual = np.linalg.norm(
+                colors[indices] - (a + fraction[:, None] * span), axis=1
+            )
+            accepted = (
+                (span_squared > 1e-8)
+                & (fraction > 0.08)
+                & (fraction < 0.92)
+                & (residual <= 20.0)
+                & (residual <= 0.35 * own_error[indices])
+                & (residual < best_residual[indices])
+            )
+            changed = indices[accepted]
+            chosen[changed] = np.where(
+                fraction[accepted] <= 0.5, left[changed], right[changed]
+            )
+            best_residual[changed] = residual[accepted]
+
+        result_flat[positions] = chosen
+        stats["edge_pixels_corrected"] += int(np.count_nonzero(chosen != original))
+
+    return result, stats
+
+
 def merge_similar_clusters(label_img, centers, distance):
     if len(centers) <= 1 or float(distance) <= 0:
         return label_img, centers
@@ -278,6 +402,21 @@ def analyze_colors(
 
     visible = build_visible_mask(rgba, background_mode, int(white_threshold))
     label_img, centers = quantize(rgba, visible, int(detect_colors))
+    label_img, analysis_stats = _correct_antialias_labels(
+        rgba, visible, label_img, centers
+    )
+    if analysis_stats["edge_pixels_corrected"]:
+        # Swatches and percentages must describe the corrected analysis. Compact
+        # any now-empty cluster while keeping label IDs and center rows aligned.
+        present = np.unique(label_img[visible])
+        lookup = np.full(len(centers), -1, dtype=np.int32)
+        corrected_centers = []
+        for new_id, old_id in enumerate(present):
+            lookup[old_id] = new_id
+            pixels = rgba[:, :, :3][label_img == old_id]
+            corrected_centers.append(np.mean(pixels, axis=0))
+        label_img[visible] = lookup[label_img[visible]]
+        centers = np.clip(corrected_centers, 0, 255).astype(np.uint8)
     if auto_merge:
         label_img, centers = merge_similar_clusters(
             label_img, centers, float(merge_distance)
@@ -311,6 +450,7 @@ def analyze_colors(
         "centers": centers,
         "rgba": rgba,
         "visible_mask": visible,
+        "analysis_stats": analysis_stats,
     }
 
 
@@ -697,12 +837,14 @@ def finalize_color_map(
         bg = np.asarray(manual_background_mask, dtype=bool)
         final_map[bg] = BG_ID
 
-    # Translate final group IDs back to representative analysis-cluster IDs for
-    # the existing Manual editor. This is display/edit storage only; geometry
-    # never uses these cluster labels again.
+    # Publish AUTO/cleanup transfers back to the Manual editor, but preserve
+    # original analysis-cluster IDs where the print group did not change. Two
+    # detected colors may currently share one print group and still need to be
+    # reassigned separately later. Geometry uses only the final group map.
     resolved_labels = labels.copy()
     for gid, cluster in model["representative_cluster"].items():
-        resolved_labels[final_map == gid] = int(cluster)
+        transferred = (final_map == gid) & (group_map != gid)
+        resolved_labels[transferred] = int(cluster)
 
     present = set(int(v) for v in np.unique(final_map) if int(v) >= 0)
     group_defs = [dict(item, present=(item["id"] in present)) for item in model["group_defs"]]
@@ -1031,13 +1173,17 @@ def _extrude_polygon_manifold(poly: Polygon, height_mm: float) -> trimesh.Trimes
             continue
         coords = list(tri.exterior.coords)[:-1]
         if len(coords) == 3:
+            # Use GEOS's robust orientation predicate. The shoelace sum in
+            # absolute coordinates can round a tiny clockwise cap triangle to
+            # zero, leaving its shared edges wound backwards. Keep every CDT
+            # face and vertex; this changes orientation only, never footprint.
+            if not tri.exterior.is_ccw:
+                coords = [coords[0], coords[2], coords[1]]
             triangles.append(coords)
     if not triangles:
         raise RuntimeError("No safe polygon triangulation could be created.")
 
     for coords in triangles:
-        if _ring_area(list(coords)) < 0:
-            coords = [coords[0], coords[2], coords[1]]
         top = [vertex_id(x, y, height_mm) for x, y in coords]
         bottom = [vertex_id(x, y, 0.0) for x, y in coords]
         faces.append(top)
@@ -1110,7 +1256,8 @@ def export_repaired_stl(mesh, path):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     raw_bad, raw_boundary, raw_overused = _mesh_manifold_edge_counts(mesh)
-    raw_warning = raw_bad != 0 or not mesh.is_watertight
+    raw_winding = bool(mesh.is_winding_consistent)
+    raw_warning = raw_bad != 0 or not mesh.is_watertight or not raw_winding
     mesh.export(path)
 
     roundtrip_error = None
@@ -1118,19 +1265,23 @@ def export_repaired_stl(mesh, path):
         loaded = trimesh.load_mesh(path, process=True)
         bad, boundary, overused = _mesh_manifold_edge_counts(loaded)
         watertight = bool(loaded.is_watertight)
+        winding = bool(loaded.is_winding_consistent)
     except Exception as exc:
         roundtrip_error = str(exc)
         bad, boundary, overused = raw_bad, raw_boundary, raw_overused
         watertight = bool(mesh.is_watertight)
+        winding = raw_winding
 
-    if raw_warning or bad != 0 or not watertight or roundtrip_error:
+    if raw_warning or bad != 0 or not watertight or not winding or roundtrip_error:
         return {
             "file": path.name,
             "bad_edges": int(bad),
             "boundary_edges": int(boundary),
             "overused_edges": int(overused),
             "watertight": watertight,
+            "winding_consistent": winding,
             "raw_bad_edges": int(raw_bad),
+            "raw_winding_consistent": raw_winding,
             "roundtrip_error": roundtrip_error,
         }
     return None
